@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Saathi - Blind Assistant</title>
+<style>
+  body { margin:0; background:#000; color:#fff; font-family:sans-serif; text-align:center; }
+  button { width:100%; height:45vh; font-size:2.5rem; font-weight:bold; border:0; background:#ffd600; color:#000; }
+  video { width:100%; max-height:40vh; }
+  p { font-size:1.2rem; padding:0 16px; }
+</style>
+</head>
+<body>
+<button id="btn">START</button>
+<p id="status" role="status">Prototype. Keep using your stick.</p>
+<video id="video" playsinline muted></video>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+const btn = document.getElementById('btn');
+const video = document.getElementById('video');
+const statusText = document.getElementById('status');
+
+// Objects worth announcing. Lower number = more urgent.
+const PRIORITY = {
+  car:1, bus:1, truck:1, motorcycle:1, train:1,
+  bicycle:2, dog:2, cow:2, horse:2,
+  person:3,
+  chair:4, bench:4, 'potted plant':4, 'fire hydrant':4, 'stop sign':4
+};
+
+let model = null, stream = null, wakeLock = null, session = 0;
+const lastSpoken = {};
+
+function say(text, urgent = false) {
+  statusText.textContent = text;
+  if (!('speechSynthesis' in window)) return;
+  if (urgent) speechSynthesis.cancel();
+  else if (speechSynthesis.speaking) return false;
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'en-IN';
+  u.rate = 1.1;
+  speechSynthesis.speak(u);
+  return true;
+}
+
+function describe(p) {
+  const [x, , w, h] = p.bbox;
+  const centre = (x + w / 2) / video.videoWidth;
+  const side = centre < 0.33 ? 'on your left' : centre > 0.67 ? 'on your right' : 'ahead';
+  // Rough guess from size in the picture, not a real distance.
+  const close = h / video.videoHeight > 0.6;
+  return { name: p.class, side, close, rank: PRIORITY[p.class] - (close ? 10 : 0) };
+}
+
+function announce(predictions) {
+  const found = predictions
+    .filter(p => p.class in PRIORITY && p.score > 0.55)
+    .map(describe)
+    .sort((a, b) => a.rank - b.rank);
+  if (!found.length) return;   // Silence never means "safe".
+
+  const o = found[0];
+  const key = o.name + o.side + o.close;
+  const now = Date.now();
+  if (now - (lastSpoken[key] || 0) < 4000) return;
+
+  const text = `${o.name} ${o.side}${o.close ? ', close' : ''}`;
+  if (say(text, o.close) !== false) {
+    lastSpoken[key] = now;
+    if (o.close && navigator.vibrate) navigator.vibrate([200, 100, 200]);
+  }
+}
+
+async function loop(id) {
+  while (id === session) {
+    try {
+      const predictions = await model.detect(video);
+      if (id === session) announce(predictions);
+    } catch (e) {
+      console.error(e);
+      if (id === session) stop('Detection failed. Saathi has stopped.');
+    }
+    await new Promise(r => setTimeout(r, 200));
+  }
+}
+
+async function start() {
+  const id = ++session;
+  btn.textContent = 'STOP';
+  say('Starting Saathi. Please wait.', true);
+  try {
+    const newStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' } }, audio: false
+    });
+    if (id !== session) { newStream.getTracks().forEach(t => t.stop()); return; }
+    stream = newStream;
+    stream.getVideoTracks()[0].onended = () => stop('Camera lost. Saathi has stopped.');
+    video.srcObject = stream;
+    await video.play();
+    model = model || await cocoSsd.load();
+    if (id !== session) return;
+    try { wakeLock = await navigator.wakeLock?.request('screen'); } catch (e) {}
+    say('Saathi is ready. Keep using your stick.', true);
+    loop(id);
+  } catch (e) {
+    console.error(e);
+    if (id === session) stop('Could not start. Check camera permission and internet.');
+  }
+}
+
+function stop(message = 'Saathi stopped.') {
+  session++;
+  stream?.getTracks().forEach(t => t.stop());
+  stream = null;
+  video.srcObject = null;
+  wakeLock?.release().catch(() => {});
+  wakeLock = null;
+  btn.textContent = 'START';
+  say(message, true);
+}
+
+btn.addEventListener('click', () => btn.textContent === 'START' ? start() : stop());
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && btn.textContent === 'STOP') stop('Saathi stopped. Press start again.');
+});
+</script>
+</body>
+</html>
